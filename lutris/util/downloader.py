@@ -317,6 +317,19 @@ class BaseDownloader(abc.ABC):
         is deliberately kept so the next attempt can resume. The default does
         nothing; subclasses with resumable progress override it."""
 
+    def _check_received_size(self, response: requests.Response, received_size: int) -> None:
+        """Raise an error if the connection was closed before we got the entire body of the response.
+
+        urllib3 only does this by itself since version 2; before that, an incomplete download looks
+        like a successful one."""
+        if self.stop_request and self.stop_request.is_set():
+            return
+        if response.headers.get("Content-Encoding"):
+            return  # The data was decompressed, so its size differs
+        expected_size = int(response.headers.get("Content-Length", "").strip() or 0)
+        if received_size < expected_size:
+            raise requests.ConnectionError("Connection closed after %d of %d bytes" % (received_size, expected_size))
+
     def on_download_failed(self, error: Exception):
         # Cancelling closes the file, which can result in an
         # error. If so, we just remain cancelled.
@@ -514,6 +527,7 @@ class SimpleDownloader(BaseDownloader):
                 raise requests.HTTPError("%s returned a %s error" % (self.url, response.status_code), response=response)
             self.full_size = int(response.headers.get("Content-Length", "").strip() or 0)
             self._write_chunks(response.iter_content(chunk_size=self.chunk_size))
+            self._check_received_size(response, self.downloaded_size)
 
     def _write_chunks(self, chunks: Iterable[bytes]) -> None:
         """Write a stream of chunks to the destination, tracking progress."""
