@@ -211,6 +211,19 @@ class BaseDownloader(abc.ABC):
         """
         return StallMonitor(self.LOW_SPEED_LIMIT, self.LOW_SPEED_TIME)
 
+    @staticmethod
+    def _is_retryable_http_error(error: requests.HTTPError) -> bool:
+        """Check if an HTTP error is transient and worth retrying.
+
+        Retries on server errors (5xx and non-standard codes above that, like
+        GitHub's 618), timeouts (408), and rate limits (429).
+        Client errors like 404, 403 are not retried.
+        """
+        if error.response is None:
+            return True  # No response means connection-level failure
+        status = error.response.status_code
+        return status >= 500 or status in (408, 429)
+
     def start(self):
         """Start the download on a background thread."""
         logger.debug("⬇ %s", self._log_name)
@@ -481,19 +494,6 @@ class SimpleDownloader(BaseDownloader):
         if last_error:
             logger.error("Download failed after %d attempts: %s", self.RETRY_ATTEMPTS, last_error)
             self.on_download_failed(last_error)
-
-    @staticmethod
-    def _is_retryable_http_error(error: requests.HTTPError) -> bool:
-        """Check if an HTTP error is transient and worth retrying.
-
-        Retries on server errors (5xx and non-standard codes above that, like
-        GitHub's 618), timeouts (408), and rate limits (429).
-        Client errors like 404, 403 are not retried.
-        """
-        if error.response is None:
-            return True  # No response means connection-level failure
-        status = error.response.status_code
-        return status >= 500 or status in (408, 429)
 
     def _do_download(self) -> None:
         """Perform a single download attempt with stall detection."""

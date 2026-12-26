@@ -25,6 +25,7 @@ class FlakyServer(ThreadingHTTPServer):
         super().__init__(("127.0.0.1", 0), FlakyHandler)
         self.data = data
         self.cut_after: list[int] = []  # for each request, the number of bytes sent before it is cut off
+        self.error_status: int | None = None  # sent instead of the file
         self.requested_offsets: list[int] = []
         self.lock = threading.Lock()
 
@@ -59,6 +60,9 @@ class FlakyHandler(BaseHTTPRequestHandler):
             body = self.server.data[start : end + 1]
             if self.server.cut_after:
                 body = body[: self.server.cut_after.pop(0)]
+        if self.server.error_status:
+            self.send_error(self.server.error_status)
+            return
         self.send_headers(start, end, is_partial=bool(match))
         self.wfile.write(body)
 
@@ -129,12 +133,23 @@ class TestConnectionClosedEarly(DownloadTestCase):
         self.assertEqual(downloader.state, downloader.ERROR)
         self.assertEqual(len(self.server.requested_offsets), 3)
 
+    def test_small_gog_file_http_errors(self):
+        """Only errors that may be temporary are worth another attempt"""
+        for status, num_requests in ((404, 1), (403, 1), (503, 3)):
+            with self.subTest(status=status):
+                self.server.error_status = status
+                self.server.requested_offsets.clear()
+                downloader = self.download(self.make_downloader(GOGDownloader, min_chunk_size=1_000_000))
+                self.assertEqual(downloader.state, downloader.ERROR)
+                self.assertEqual(len(self.server.requested_offsets), num_requests)
+
 
 class DiskFile:
     """A file that uses the given function to write."""
 
-    def __init__(self, file, write):
+    def __init__(self, file, write, close_error=None):
         self.file = file
+        self.close_error = close_error
         self.seek = file.seek
         self.write = lambda data: write(file, data)
 
@@ -143,16 +158,18 @@ class DiskFile:
 
     def __exit__(self, *_exc_info):
         self.file.close()
+        if self.close_error:
+            raise self.close_error
 
 
 class TestGOGWriter(DownloadTestCase):
-    def use_disk(self, write):
-        """Have the writer thread call write(file, data) to write."""
+    def use_disk(self, write, close_error=None):
+        """Have the writer thread call write(file, data) to write, and raise 'close_error' when it closes the file."""
         real_open = open
 
         def open_file(path, mode):
             file = real_open(path, mode)
-            return DiskFile(file, write) if mode == "r+b" else file
+            return DiskFile(file, write, close_error) if mode == "r+b" else file
 
         patcher = patch("lutris.util.gog_downloader.open", open_file, create=True)
         patcher.start()
@@ -170,6 +187,13 @@ class TestGOGWriter(DownloadTestCase):
         self.assertEqual(downloader.state, downloader.ERROR)
         self.assertIn("No space left", str(downloader.error))
         self.assertTrue(downloader._write_queue.empty())
+
+    def test_error_on_close(self):
+        """The writer must not wait for a second sentinel if it fails after the first one"""
+        self.use_disk(lambda file, data: file.write(data), close_error=OSError("No space left on device"))
+        downloader = self.download(self.make_downloader(GOGDownloader))
+        self.assertEqual(downloader.state, downloader.ERROR)
+        self.assertIn("No space left", str(downloader.error))
 
     def test_slow_disk(self):
         """The download is not complete before everything is written, however long that takes"""

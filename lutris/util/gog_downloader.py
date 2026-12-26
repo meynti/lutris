@@ -207,7 +207,9 @@ class GOGDownloader(BaseDownloader):
             logger.error("Writer thread failed: %s", ex)
             self._writer_error = ex
             self._writer_error_event.set()
-            # Workers may be waiting for space in the queue, so empty it until the sentinel arrives
+            # Workers may be waiting for space in the queue, so empty it until the sentinel arrives.
+            # If only closing the file failed, 'item' is already the sentinel. No other one will come
+            # then, so waiting for it would hang.
             while item is not None:
                 item = self._write_queue.get()
 
@@ -544,7 +546,8 @@ class GOGDownloader(BaseDownloader):
                 break
             except (requests.RequestException, DownloadStallError) as ex:
                 is_stopped = self.stop_request and self.stop_request.is_set()
-                if is_stopped or attempt == self.RETRY_ATTEMPTS - 1:
+                is_permanent = isinstance(ex, requests.HTTPError) and not self._is_retryable_http_error(ex)
+                if is_stopped or is_permanent or attempt == self.RETRY_ATTEMPTS - 1:
                     raise
                 logger.warning(
                     "GOG download attempt %d/%d failed: %s, retrying in %ds...",
